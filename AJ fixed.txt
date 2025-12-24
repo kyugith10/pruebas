@@ -1,0 +1,1749 @@
+-- ===== SERVICIOS =====
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
+local TextService = game:GetService("TextService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+-- ══════════════════════════════════════════════════════════════════════
+--                    CONFIGURACIÓN DE DELAY (AJUSTABLE)
+-- ══════════════════════════════════════════════════════════════════════
+local JOIN_DELAY = 1.5  -- Segundos de espera después del banner antes de unirse
+-- ══════════════════════════════════════════════════════════════════════
+
+-- ===== CONFIGURACIÓN TÉCNICA =====
+local API_URL = "https://webhooks-api-production-0ca4.up.railway.app/Autojoiner"
+local REFRESH_SEC = 0.25
+local MAX_AGE_SEC = 120
+local RETRY_DELAY_SEC = 0.12
+local TELEPORT_TIMEOUT = 4.0
+local TOAST_LIFE_SEC = 6.0
+local TOAST_FADE_SEC = 0.5
+local MAX_TOASTS = 6
+local SOUND_COOLDOWN = 0.2
+local SECRET_KEY = "dont-leak-my-autojoiner-source-16-32"
+local TOK_PREFIX = "EN2:"
+local CONFIG_FILE = "KyuremAjconfig_Config.json"
+
+-- ===== DETECCIÓN DE MÓVIL =====
+local IS_MOBILE = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+-- ===== COLORES DEL TEMA =====
+local COLORS = {
+    Background = Color3.fromRGB(15, 15, 20),
+    Panel = Color3.fromRGB(25, 25, 35),
+    PanelLight = Color3.fromRGB(35, 35, 50),
+    Accent = Color3.fromRGB(138, 43, 226),      -- Vibrant purple
+    AccentHover = Color3.fromRGB(158, 63, 246),
+    AccentDark = Color3.fromRGB(98, 23, 186),
+    Success = Color3.fromRGB(46, 204, 113),
+    Error = Color3.fromRGB(231, 76, 60),
+    Warning = Color3.fromRGB(241, 196, 15),
+    Text = Color3.fromRGB(255, 255, 255),
+    TextDim = Color3.fromRGB(150, 150, 165),
+    TextDark = Color3.fromRGB(100, 100, 115),
+    Border = Color3.fromRGB(60, 60, 80),
+    InputBg = Color3.fromRGB(20, 20, 28),
+    ScrollBar = Color3.fromRGB(80, 80, 100),
+}
+
+-- ===== CONFIGURACIÓN POR DEFECTO =====
+local DEFAULT_CONFIG = {
+    MIN_VALUE = 30,  -- In millions
+    MAX_VALUE = 100000,  -- In millions
+    SOUND_ID = "5476307813",
+    EXCLUDE = {},  -- {name = "Los 67", value = 150, operator = "<"}
+    INCLUDE = {},  -- {name = "Tralaledon", value = 10, operator = ">"}
+    PRIORITY = {}, -- {name = "Bombardiro", value = 100}
+    RETRY_CONFIG = {
+        {tier = "1B+", tries = 13},
+        {tier = "300M+", tries = 10},
+        {tier = "100M+", tries = 20},
+        {tier = "50M+", tries = 15},
+        {tier = "10M+", tries = 10},
+        {tier = "1M+", tries = 10},
+    }
+}
+
+-- ===== ESTADO =====
+local Config = nil
+local AJ_On = false
+local GuiVisible = false
+local CurrentTab = "General"
+
+-- ===== FUNCIONES DE GUARDADO/CARGA =====
+local function deepCopy(t)
+    if type(t) ~= "table" then return t end
+    local copy = {}
+    for k, v in pairs(t) do
+        copy[k] = deepCopy(v)
+    end
+    return copy
+end
+
+local function saveConfig()
+    local success, err = pcall(function()
+        local json = HttpService:JSONEncode(Config)
+        writefile(CONFIG_FILE, json)
+    end)
+    if not success then
+        warn("[AutoJoiner] Error saving config: " .. tostring(err))
+    end
+end
+
+local function loadConfig()
+    local success, result = pcall(function()
+        if isfile(CONFIG_FILE) then
+            local json = readfile(CONFIG_FILE)
+            return HttpService:JSONDecode(json)
+        end
+        return nil
+    end)
+    
+    if success and result then
+        -- Merge with default to ensure all fields exist
+        Config = deepCopy(DEFAULT_CONFIG)
+        for k, v in pairs(result) do
+            if type(v) == "table" then
+                Config[k] = deepCopy(v)
+            else
+                Config[k] = v
+            end
+        end
+    else
+        Config = deepCopy(DEFAULT_CONFIG)
+    end
+end
+
+-- Load config at startup
+loadConfig()
+
+-- ===== UTILIDADES DE ENCRIPTACIÓN =====
+local bxor
+if bit32 and bit32.bxor then 
+    bxor = bit32.bxor
+elseif bit and bit.bxor then 
+    bxor = bit.bxor
+else 
+    bxor = function(a, b) 
+        local r, bitv = 0, 1 
+        for _ = 0, 31 do 
+            local abit = a % 2 
+            local bbit = b % 2 
+            if abit ~= bbit then r = r + bitv end 
+            a = (a - abit) / 2 
+            b = (b - bbit) / 2 
+            bitv = bitv * 2 
+        end 
+        return r 
+    end 
+end
+
+local function xorBytes(s, key)
+    local out, klen = {}, #key
+    for i = 1, #s do
+        local sb = string.byte(s, i)
+        local kb = string.byte(key, ((i - 1) % klen) + 1)
+        out[#out + 1] = string.char(bxor(sb, kb))
+    end
+    return table.concat(out)
+end
+
+local function fromHex(h)
+    local t = {}
+    for i = 1, #h, 2 do
+        local b = tonumber(h:sub(i, i + 1), 16)
+        t[#t + 1] = string.char(b or 0)
+    end
+    return table.concat(t)
+end
+
+local function isHex(s)
+    return type(s) == "string" and s:match("^[0-9A-Fa-f]+$") ~= nil
+end
+
+local function stripPrefixOrReturnHex(s)
+    s = (s or ""):gsub("%s+", "")
+    if s:sub(1, #TOK_PREFIX) == TOK_PREFIX then
+        return s:sub(#TOK_PREFIX + 1)
+    end
+    return s
+end
+
+local function decryptTokenAny(tok)
+    if not tok or tok == "" then return nil, "empty" end
+    local raw = tostring(tok)
+    
+    -- If it's a normal Roblox GUID (format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)
+    if raw:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
+        return raw
+    end
+    
+    -- If it has the EN2: prefix, try to decrypt
+    local hex = stripPrefixOrReturnHex(raw)
+    if hex ~= raw and isHex(hex) then
+        if (#hex % 2) ~= 0 then return nil, "bad_hex_len" end
+        local bytes = fromHex(hex)
+        local jid = xorBytes(bytes, SECRET_KEY)
+        if #jid < 10 then return nil, "too_short" end
+        return jid
+    end
+    
+    -- If it's pure hex (encrypted without prefix)
+    if isHex(raw) and #raw > 30 then
+        if (#raw % 2) ~= 0 then return nil, "bad_hex_len" end
+        local bytes = fromHex(raw)
+        local jid = xorBytes(bytes, SECRET_KEY)
+        if #jid >= 10 then return jid end
+    end
+    
+    -- Return as-is if it has reasonable length (plain jobId)
+    if #raw >= 10 then
+        return raw
+    end
+    
+    return nil, "invalid"
+end
+
+-- ===== UTILIDADES GENERALES =====
+local function formatMoney(n)
+    if n >= 1e12 then return string.format("%.2fT", n / 1e12)
+    elseif n >= 1e9 then return string.format("%.2fB", n / 1e9)
+    elseif n >= 1e6 then return string.format("%.2fM", n / 1e6)
+    elseif n >= 1e3 then return string.format("%.1fK", n / 1e3)
+    else return tostring(n) end
+end
+
+-- NOTE: The API already sends numericMPS in millions (5 = 5M, 100 = 100M)
+-- So we DON'T multiply, we work directly in millions
+local function toMillions(val)
+    -- Config is already in millions, don't convert
+    return tonumber(val) or 0
+end
+
+local function fromMillions(val)
+    return tonumber(val) or 0
+end
+
+local function safeISOtoUnix(iso)
+    if not iso then return os.time() end
+    local ok, ts = pcall(function()
+        local y, mo, d, h, mi, s = iso:match("(%d+)%-(%d+)%-(%d+)T(%d+):(%d+):(%d+)")
+        return os.time({year = y, month = mo, day = d, hour = h, min = mi, sec = s})
+    end)
+    return (ok and ts) or os.time()
+end
+
+local function fetchData()
+    local ok, res = pcall(function()
+        return HttpService:JSONDecode(game:HttpGet(API_URL))
+    end)
+    return (ok and type(res) == "table") and res or {}
+end
+
+local function normalize(s)
+    s = tostring(s or ""):lower()
+    s = s:gsub("á", "a"):gsub("à", "a"):gsub("ä", "a"):gsub("â", "a"):gsub("ã", "a")
+        :gsub("é", "e"):gsub("è", "e"):gsub("ë", "e"):gsub("ê", "e")
+        :gsub("í", "i"):gsub("ì", "i"):gsub("ï", "i"):gsub("î", "i")
+        :gsub("ó", "o"):gsub("ò", "o"):gsub("ö", "o"):gsub("ô", "o"):gsub("õ", "o")
+        :gsub("ú", "u"):gsub("ù", "u"):gsub("ü", "u"):gsub("û", "u")
+        :gsub("ñ", "n"):gsub("ç", "c")
+    s = s:gsub("[%s%p_]+", "")
+    return s
+end
+
+local function nameMatches(key, cand)
+    if not key or not cand then return false end
+    return normalize(cand):find(normalize(key), 1, true) ~= nil
+end
+
+local function cmp(op, a, b)
+    if op == "<" then return a < b
+    elseif op == ">" then return a > b
+    elseif op == "<=" then return a <= b
+    elseif op == ">=" then return a >= b
+    elseif op == "==" or op == "=" then return a == b
+    end
+    return false
+end
+
+-- ===== FILTROS =====
+local function isExcludedByConfig(name, val)
+    for _, ex in ipairs(Config.EXCLUDE) do
+        if nameMatches(ex.name, name) then
+            if ex.operator and ex.value then
+                if cmp(ex.operator, val, tonumber(ex.value)) then
+                    return true
+                end
+            else
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function isIncludedByConfig(name, val)
+    for _, inc in ipairs(Config.INCLUDE) do
+        if nameMatches(inc.name, name) then
+            if inc.operator and inc.value then
+                if cmp(inc.operator, val, tonumber(inc.value)) then
+                    return true
+                end
+            else
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function isPriorityByConfig(name)
+    for _, p in ipairs(Config.PRIORITY) do
+        if nameMatches(p.name, name) then
+            return true, tonumber(p.value) or 0
+        end
+    end
+    return false, 0
+end
+
+local function collectNamesAndDetailMap(b)
+    local names = {}
+    local detailsMap = {}
+    
+    if b.name then
+        table.insert(names, b.name)
+        detailsMap[b.name] = b.numericMPS or 0
+    end
+    
+    if b.details and type(b.details) == "table" then
+        for nm, v in pairs(b.details) do
+            table.insert(names, nm)
+            detailsMap[nm] = tonumber(v) or 0
+        end
+    end
+    
+    return names, detailsMap
+end
+
+local function passesFilters(names, detailsMap, serverVal)
+    -- Check INCLUDE first (whitelist)
+    for _, nm in ipairs(names) do
+        local val = detailsMap[nm] or serverVal
+        if isIncludedByConfig(nm, val) then
+            if not isExcludedByConfig(nm, val) then
+                return true
+            end
+        end
+    end
+    
+    -- Check PRIORITY
+    for _, nm in ipairs(names) do
+        local isPrio, _ = isPriorityByConfig(nm)
+        if isPrio then
+            local val = detailsMap[nm] or serverVal
+            if not isExcludedByConfig(nm, val) then
+                return true
+            end
+        end
+    end
+    
+    -- Check value range
+    if serverVal >= Config.MIN_VALUE and serverVal <= Config.MAX_VALUE then
+        for _, nm in ipairs(names) do
+            local val = detailsMap[nm] or serverVal
+            if isExcludedByConfig(nm, val) then
+                return false
+            end
+        end
+        return true
+    end
+    
+    return false
+end
+
+local function chooseRetries(val)
+    for _, cfg in ipairs(Config.RETRY_CONFIG) do
+        local tier = cfg.tier
+        local threshold = 0
+        if tier:find("B") then
+            threshold = tonumber(tier:match("([%d%.]+)")) * 1000 or 0
+        elseif tier:find("M") then
+            threshold = tonumber(tier:match("([%d%.]+)")) or 0
+        end
+        if val >= threshold then
+            return cfg.tries
+        end
+    end
+    return 8
+end
+
+-- ===== GUI PRINCIPAL =====
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "Nova AutoJoiner"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+pcall(function()
+    if syn and syn.protect_gui then
+        syn.protect_gui(ScreenGui)
+        ScreenGui.Parent = CoreGui
+    elseif gethui then
+        ScreenGui.Parent = gethui()
+    else
+        ScreenGui.Parent = CoreGui
+    end
+end)
+
+-- ===== UTILIDADES GUI =====
+local function createCorner(parent, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius or 8)
+    corner.Parent = parent
+    return corner
+end
+
+local function createStroke(parent, color, thickness)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = color or COLORS.Border
+    stroke.Thickness = thickness or 1
+    stroke.Parent = parent
+    return stroke
+end
+
+local function createPadding(parent, padding)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, padding)
+    pad.PaddingBottom = UDim.new(0, padding)
+    pad.PaddingLeft = UDim.new(0, padding)
+    pad.PaddingRight = UDim.new(0, padding)
+    pad.Parent = parent
+    return pad
+end
+
+-- ===== FUNCIÓN DRAGGABLE =====
+local function makeDraggable(frame)
+    local dragging, dragInput, dragStart, startPos
+    
+    frame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    
+    frame.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+-- ===== TAMAÑOS RESPONSIVOS =====
+local UI_SIZES = {
+    ButtonWidth = IS_MOBILE and 90 or 120,
+    ButtonHeight = IS_MOBILE and 32 or 40,
+    ButtonTextSize = IS_MOBILE and 11 or 14,
+    PanelWidth = IS_MOBILE and 320 or 480,
+    PanelHeight = IS_MOBILE and 400 or 520,
+    HeaderHeight = IS_MOBILE and 44 or 56,
+    TitleSize = IS_MOBILE and 14 or 20,
+    TabHeight = IS_MOBILE and 28 or 36,
+    TabWidth = IS_MOBILE and 80 or 120,
+    TabTextSize = IS_MOBILE and 10 or 14,
+    InputHeight = IS_MOBILE and 28 or 36,
+    LabelSize = IS_MOBILE and 11 or 13,
+    Padding = IS_MOBILE and 10 or 16,
+    SectionPadding = IS_MOBILE and 10 or 16,
+    ItemHeight = IS_MOBILE and 26 or 32,
+    AddBtnTextSize = IS_MOBILE and 10 or 12,
+}
+
+-- ===== BOTÓN AUTO JOIN =====
+local AutoJoinBtn = Instance.new("TextButton")
+AutoJoinBtn.Name = "AutoJoinBtn"
+AutoJoinBtn.Size = UDim2.new(0, UI_SIZES.ButtonWidth, 0, UI_SIZES.ButtonHeight)
+AutoJoinBtn.Position = UDim2.new(0, 10, 0.5, -40)
+AutoJoinBtn.BackgroundColor3 = COLORS.Panel
+AutoJoinBtn.Text = "Auto Join"
+AutoJoinBtn.TextColor3 = COLORS.Error
+AutoJoinBtn.Font = Enum.Font.GothamBold
+AutoJoinBtn.TextSize = UI_SIZES.ButtonTextSize
+AutoJoinBtn.Parent = ScreenGui
+createCorner(AutoJoinBtn, 10)
+createStroke(AutoJoinBtn, COLORS.Border, 2)
+makeDraggable(AutoJoinBtn)
+
+local function updateAutoJoinBtn()
+    AutoJoinBtn.TextColor3 = AJ_On and COLORS.Success or COLORS.Error
+end
+
+AutoJoinBtn.MouseButton1Click:Connect(function()
+    AJ_On = not AJ_On
+    updateAutoJoinBtn()
+end)
+
+-- ===== BOTÓN SETUP =====
+local SetupBtn = Instance.new("TextButton")
+SetupBtn.Name = "SetupBtn"
+SetupBtn.Size = UDim2.new(0, UI_SIZES.ButtonWidth, 0, UI_SIZES.ButtonHeight)
+SetupBtn.Position = UDim2.new(0, 10, 0.5, 0)
+SetupBtn.BackgroundColor3 = COLORS.Accent
+SetupBtn.Text = "⚙ Setup"
+SetupBtn.TextColor3 = COLORS.Text
+SetupBtn.Font = Enum.Font.GothamBold
+SetupBtn.TextSize = UI_SIZES.ButtonTextSize
+SetupBtn.Parent = ScreenGui
+createCorner(SetupBtn, 10)
+createStroke(SetupBtn, COLORS.AccentDark, 2)
+makeDraggable(SetupBtn)
+
+SetupBtn.MouseEnter:Connect(function()
+    TweenService:Create(SetupBtn, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.AccentHover}):Play()
+end)
+SetupBtn.MouseLeave:Connect(function()
+    TweenService:Create(SetupBtn, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.Accent}):Play()
+end)
+
+-- ===== PANEL PRINCIPAL =====
+local MainPanel = Instance.new("Frame")
+MainPanel.Name = "MainPanel"
+MainPanel.Parent = ScreenGui
+MainPanel.Size = UDim2.new(0, UI_SIZES.PanelWidth, 0, UI_SIZES.PanelHeight)
+MainPanel.Position = UDim2.new(0.5, -UI_SIZES.PanelWidth/2, 0.5, -UI_SIZES.PanelHeight/2)
+MainPanel.BackgroundColor3 = COLORS.Background
+MainPanel.Visible = false
+MainPanel.ZIndex = 50
+createCorner(MainPanel, IS_MOBILE and 12 or 16)
+createStroke(MainPanel, COLORS.Border, 2)
+
+-- Header
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Parent = MainPanel
+Header.Size = UDim2.new(1, 0, 0, UI_SIZES.HeaderHeight)
+Header.BackgroundColor3 = COLORS.Panel
+Header.BorderSizePixel = 0
+Header.ZIndex = 51
+
+local HeaderCorner = Instance.new("UICorner")
+HeaderCorner.CornerRadius = UDim.new(0, IS_MOBILE and 12 or 16)
+HeaderCorner.Parent = Header
+
+local HeaderFix = Instance.new("Frame")
+HeaderFix.Parent = Header
+HeaderFix.Size = UDim2.new(1, 0, 0, 20)
+HeaderFix.Position = UDim2.new(0, 0, 1, -20)
+HeaderFix.BackgroundColor3 = COLORS.Panel
+HeaderFix.BorderSizePixel = 0
+HeaderFix.ZIndex = 51
+
+local Title = Instance.new("TextLabel")
+Title.Name = "Title"
+Title.Parent = Header
+Title.Size = UDim2.new(1, -80, 1, 0)
+Title.Position = UDim2.new(0, IS_MOBILE and 12 or 20, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = IS_MOBILE and "⚡ Nova AJ" or "⚡ Nova AutoJoiner"
+Title.TextSize = UI_SIZES.TitleSize
+Title.Font = Enum.Font.GothamBlack
+Title.TextColor3 = COLORS.Text
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.ZIndex = 52
+
+local CloseButton = Instance.new("TextButton")
+CloseButton.Name = "Close"
+CloseButton.Parent = Header
+CloseButton.Size = UDim2.new(0, IS_MOBILE and 28 or 36, 0, IS_MOBILE and 28 or 36)
+CloseButton.Position = UDim2.new(1, IS_MOBILE and -36 or -46, 0, IS_MOBILE and 8 or 10)
+CloseButton.BackgroundColor3 = COLORS.PanelLight
+CloseButton.Text = "✕"
+CloseButton.TextSize = IS_MOBILE and 12 or 16
+CloseButton.Font = Enum.Font.GothamBold
+CloseButton.TextColor3 = COLORS.TextDim
+CloseButton.AutoButtonColor = false
+CloseButton.ZIndex = 52
+createCorner(CloseButton, 8)
+
+CloseButton.MouseEnter:Connect(function()
+    TweenService:Create(CloseButton, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.Error, TextColor3 = COLORS.Text}):Play()
+end)
+CloseButton.MouseLeave:Connect(function()
+    TweenService:Create(CloseButton, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.PanelLight, TextColor3 = COLORS.TextDim}):Play()
+end)
+
+-- Content Area
+local Content = Instance.new("Frame")
+Content.Name = "Content"
+Content.Parent = MainPanel
+Content.Size = UDim2.new(1, -UI_SIZES.Padding*2, 1, -(UI_SIZES.HeaderHeight + UI_SIZES.TabHeight + 30))
+Content.Position = UDim2.new(0, UI_SIZES.Padding, 0, UI_SIZES.HeaderHeight + 8)
+Content.BackgroundTransparency = 1
+Content.ZIndex = 51
+
+-- Tab Buttons
+local TabBar = Instance.new("Frame")
+TabBar.Name = "TabBar"
+TabBar.Parent = MainPanel
+TabBar.Size = UDim2.new(1, -UI_SIZES.Padding*2, 0, UI_SIZES.TabHeight + 8)
+TabBar.Position = UDim2.new(0, UI_SIZES.Padding, 1, -(UI_SIZES.TabHeight + 16))
+TabBar.BackgroundTransparency = 1
+TabBar.ZIndex = 51
+
+local TabLayout = Instance.new("UIListLayout")
+TabLayout.Parent = TabBar
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.Padding = UDim.new(0, 8)
+
+local Tabs = {"General", "Filters"}
+local TabButtons = {}
+local TabContents = {}
+
+for _, tabName in ipairs(Tabs) do
+    local btn = Instance.new("TextButton")
+    btn.Name = tabName
+    btn.Parent = TabBar
+    btn.Size = UDim2.new(0, UI_SIZES.TabWidth, 0, UI_SIZES.TabHeight)
+    btn.BackgroundColor3 = COLORS.Panel
+    btn.Text = tabName
+    btn.TextSize = UI_SIZES.TabTextSize
+    btn.Font = Enum.Font.GothamBold
+    btn.TextColor3 = COLORS.TextDim
+    btn.AutoButtonColor = false
+    btn.ZIndex = 52
+    createCorner(btn, 8)
+    
+    TabButtons[tabName] = btn
+    
+    local content = Instance.new("ScrollingFrame")
+    content.Name = tabName .. "Content"
+    content.Parent = Content
+    content.Size = UDim2.fromScale(1, 1)
+    content.BackgroundTransparency = 1
+    content.ScrollBarThickness = 4
+    content.ScrollBarImageColor3 = COLORS.ScrollBar
+    content.Visible = tabName == "General"
+    content.ZIndex = 51
+    content.CanvasSize = UDim2.new(0, 0, 0, 0)
+    content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    
+    local contentLayout = Instance.new("UIListLayout")
+    contentLayout.Parent = content
+    contentLayout.Padding = UDim.new(0, IS_MOBILE and 8 or 12)
+    contentLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    
+    TabContents[tabName] = content
+end
+
+local function selectTab(tabName)
+    CurrentTab = tabName
+    for name, btn in pairs(TabButtons) do
+        if name == tabName then
+            TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.Accent, TextColor3 = COLORS.Text}):Play()
+        else
+            TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.Panel, TextColor3 = COLORS.TextDim}):Play()
+        end
+    end
+    for name, content in pairs(TabContents) do
+        content.Visible = name == tabName
+    end
+end
+
+for name, btn in pairs(TabButtons) do
+    btn.MouseButton1Click:Connect(function()
+        selectTab(name)
+    end)
+end
+
+selectTab("General")
+
+-- ===== COMPONENTES DE INPUT =====
+local function createSection(parent, title)
+    local section = Instance.new("Frame")
+    section.Size = UDim2.new(1, 0, 0, 0)
+    section.AutomaticSize = Enum.AutomaticSize.Y
+    section.BackgroundColor3 = COLORS.Panel
+    section.Parent = parent
+    section.ZIndex = 52
+    createCorner(section, IS_MOBILE and 8 or 12)
+    createPadding(section, UI_SIZES.SectionPadding)
+    
+    local layout = Instance.new("UIListLayout")
+    layout.Parent = section
+    layout.Padding = UDim.new(0, IS_MOBILE and 8 or 12)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    
+    if title then
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 0, IS_MOBILE and 16 or 20)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = title
+        lbl.TextSize = IS_MOBILE and 11 or 14
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextColor3 = COLORS.Accent
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = section
+        lbl.LayoutOrder = 0
+        lbl.ZIndex = 53
+    end
+    
+    return section
+end
+
+local function createNumberInput(parent, label, defaultVal, onChange)
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, 0, 0, UI_SIZES.InputHeight)
+    container.BackgroundTransparency = 1
+    container.Parent = parent
+    container.ZIndex = 53
+    
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.5, -8, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextSize = UI_SIZES.LabelSize
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextColor3 = COLORS.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = container
+    lbl.ZIndex = 53
+    
+    local inputFrame = Instance.new("Frame")
+    inputFrame.Size = UDim2.new(0.5, -8, 1, 0)
+    inputFrame.Position = UDim2.new(0.5, 8, 0, 0)
+    inputFrame.BackgroundColor3 = COLORS.InputBg
+    inputFrame.Parent = container
+    inputFrame.ZIndex = 53
+    createCorner(inputFrame, 8)
+    createStroke(inputFrame, COLORS.Border, 1)
+    
+    local input = Instance.new("TextBox")
+    input.Size = UDim2.new(1, -16, 1, 0)
+    input.Position = UDim2.new(0, 8, 0, 0)
+    input.BackgroundTransparency = 1
+    input.Text = tostring(defaultVal)
+    input.TextSize = IS_MOBILE and 12 or 14
+    input.Font = Enum.Font.GothamBold
+    input.TextColor3 = COLORS.Text
+    input.PlaceholderColor3 = COLORS.TextDark
+    input.TextXAlignment = Enum.TextXAlignment.Right
+    input.ClearTextOnFocus = false
+    input.Parent = inputFrame
+    input.ZIndex = 54
+    
+    input.FocusLost:Connect(function()
+        local num = tonumber(input.Text)
+        if num then
+            onChange(num)
+        else
+            input.Text = tostring(defaultVal)
+        end
+    end)
+    
+    return input
+end
+
+local function createTextInput(parent, label, defaultVal, onChange)
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, 0, 0, UI_SIZES.InputHeight)
+    container.BackgroundTransparency = 1
+    container.Parent = parent
+    container.ZIndex = 53
+    
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.35, -8, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextSize = UI_SIZES.LabelSize
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextColor3 = COLORS.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = container
+    lbl.ZIndex = 53
+    
+    local inputFrame = Instance.new("Frame")
+    inputFrame.Size = UDim2.new(0.65, -8, 1, 0)
+    inputFrame.Position = UDim2.new(0.35, 8, 0, 0)
+    inputFrame.BackgroundColor3 = COLORS.InputBg
+    inputFrame.Parent = container
+    inputFrame.ZIndex = 53
+    createCorner(inputFrame, 8)
+    createStroke(inputFrame, COLORS.Border, 1)
+    
+    local input = Instance.new("TextBox")
+    input.Size = UDim2.new(1, -16, 1, 0)
+    input.Position = UDim2.new(0, 8, 0, 0)
+    input.BackgroundTransparency = 1
+    input.Text = tostring(defaultVal)
+    input.TextSize = IS_MOBILE and 12 or 14
+    input.Font = Enum.Font.GothamBold
+    input.TextColor3 = COLORS.Text
+    input.PlaceholderColor3 = COLORS.TextDark
+    input.TextXAlignment = Enum.TextXAlignment.Left
+    input.ClearTextOnFocus = false
+    input.Parent = inputFrame
+    input.ZIndex = 54
+    
+    input.FocusLost:Connect(function()
+        onChange(input.Text)
+    end)
+    
+    return input
+end
+
+local function createToggle(parent, label, defaultVal, onChange)
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, 0, 0, UI_SIZES.InputHeight)
+    container.BackgroundTransparency = 1
+    container.Parent = parent
+    container.ZIndex = 53
+    
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextSize = UI_SIZES.LabelSize
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextColor3 = COLORS.Text
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = container
+    lbl.ZIndex = 53
+    
+    local toggleBg = Instance.new("TextButton")
+    toggleBg.Size = UDim2.new(0, IS_MOBILE and 40 or 50, 0, IS_MOBILE and 22 or 26)
+    toggleBg.Position = UDim2.new(1, IS_MOBILE and -40 or -50, 0.5, IS_MOBILE and -11 or -13)
+    toggleBg.BackgroundColor3 = defaultVal and COLORS.Success or COLORS.PanelLight
+    toggleBg.Text = ""
+    toggleBg.AutoButtonColor = false
+    toggleBg.Parent = container
+    toggleBg.ZIndex = 53
+    createCorner(toggleBg, IS_MOBILE and 11 or 13)
+    
+    local toggleCircle = Instance.new("Frame")
+    toggleCircle.Size = UDim2.new(0, IS_MOBILE and 16 or 20, 0, IS_MOBILE and 16 or 20)
+    toggleCircle.Position = defaultVal and UDim2.new(1, IS_MOBILE and -19 or -23, 0.5, IS_MOBILE and -8 or -10) or UDim2.new(0, 3, 0.5, IS_MOBILE and -8 or -10)
+    toggleCircle.BackgroundColor3 = COLORS.Text
+    toggleCircle.Parent = toggleBg
+    toggleCircle.ZIndex = 54
+    createCorner(toggleCircle, IS_MOBILE and 8 or 10)
+    
+    local isOn = defaultVal
+    
+    toggleBg.MouseButton1Click:Connect(function()
+        isOn = not isOn
+        TweenService:Create(toggleBg, TweenInfo.new(0.15), {BackgroundColor3 = isOn and COLORS.Success or COLORS.PanelLight}):Play()
+        TweenService:Create(toggleCircle, TweenInfo.new(0.15), {Position = isOn and UDim2.new(1, IS_MOBILE and -19 or -23, 0.5, IS_MOBILE and -8 or -10) or UDim2.new(0, 3, 0.5, IS_MOBILE and -8 or -10)}):Play()
+        onChange(isOn)
+    end)
+    
+    return {
+        set = function(val)
+            isOn = val
+            toggleBg.BackgroundColor3 = isOn and COLORS.Success or COLORS.PanelLight
+            toggleCircle.Position = isOn and UDim2.new(1, IS_MOBILE and -19 or -23, 0.5, IS_MOBILE and -8 or -10) or UDim2.new(0, 3, 0.5, IS_MOBILE and -8 or -10)
+        end
+    }
+end
+
+local function createButton(parent, text, onClick)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, IS_MOBILE and 32 or 40)
+    btn.BackgroundColor3 = COLORS.Accent
+    btn.Text = text
+    btn.TextSize = IS_MOBILE and 12 or 14
+    btn.Font = Enum.Font.GothamBold
+    btn.TextColor3 = COLORS.Text
+    btn.AutoButtonColor = false
+    btn.Parent = parent
+    btn.ZIndex = 53
+    createCorner(btn, 10)
+    
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.AccentHover}):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = COLORS.Accent}):Play()
+    end)
+    btn.MouseButton1Click:Connect(onClick)
+    
+    return btn
+end
+
+-- ===== GENERAL TAB =====
+local generalContent = TabContents["General"]
+
+local mainSection = createSection(generalContent, "Main Settings")
+mainSection.LayoutOrder = 1
+
+createNumberInput(mainSection, "Min Value (M)", Config.MIN_VALUE, function(val)
+    Config.MIN_VALUE = val
+    saveConfig()
+end)
+
+createNumberInput(mainSection, "Max Value (M)", Config.MAX_VALUE, function(val)
+    Config.MAX_VALUE = val
+    saveConfig()
+end)
+
+local soundSection = createSection(generalContent, "Sound Settings")
+soundSection.LayoutOrder = 2
+
+createTextInput(soundSection, "Sound ID", Config.SOUND_ID, function(val)
+    Config.SOUND_ID = val
+    saveConfig()
+end)
+
+-- ===== FILTERS TAB =====
+local filtersContent = TabContents["Filters"]
+
+local function createFilterList(parent, title, configKey, layoutOrder)
+    local section = createSection(parent, title)
+    section.LayoutOrder = layoutOrder
+    
+    local listFrame = Instance.new("Frame")
+    listFrame.Size = UDim2.new(1, 0, 0, 0)
+    listFrame.AutomaticSize = Enum.AutomaticSize.Y
+    listFrame.BackgroundTransparency = 1
+    listFrame.Parent = section
+    listFrame.ZIndex = 53
+    listFrame.LayoutOrder = 1
+    
+    local listLayout = Instance.new("UIListLayout")
+    listLayout.Parent = listFrame
+    listLayout.Padding = UDim.new(0, IS_MOBILE and 4 or 6)
+    listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    
+    local function refreshList()
+        for _, child in ipairs(listFrame:GetChildren()) do
+            if child:IsA("Frame") then child:Destroy() end
+        end
+        
+        for i, item in ipairs(Config[configKey]) do
+            local itemFrame = Instance.new("Frame")
+            itemFrame.Size = UDim2.new(1, 0, 0, UI_SIZES.ItemHeight)
+            itemFrame.BackgroundColor3 = COLORS.InputBg
+            itemFrame.Parent = listFrame
+            itemFrame.ZIndex = 54
+            itemFrame.LayoutOrder = i
+            createCorner(itemFrame, 6)
+            
+            local itemText = item.name
+            if item.operator and item.value then
+                itemText = itemText .. " " .. item.operator .. " " .. item.value .. "M"
+            end
+            
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -36, 1, 0)
+            lbl.Position = UDim2.new(0, 8, 0, 0)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = itemText
+            lbl.TextSize = IS_MOBILE and 10 or 12
+            lbl.Font = Enum.Font.Gotham
+            lbl.TextColor3 = COLORS.Text
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.TextTruncate = Enum.TextTruncate.AtEnd
+            lbl.Parent = itemFrame
+            lbl.ZIndex = 55
+            
+            local delBtn = Instance.new("TextButton")
+            delBtn.Size = UDim2.new(0, IS_MOBILE and 20 or 24, 0, IS_MOBILE and 20 or 24)
+            delBtn.Position = UDim2.new(1, IS_MOBILE and -24 or -28, 0.5, IS_MOBILE and -10 or -12)
+            delBtn.BackgroundColor3 = COLORS.Error
+            delBtn.BackgroundTransparency = 0.5
+            delBtn.Text = "✕"
+            delBtn.TextSize = IS_MOBILE and 10 or 12
+            delBtn.Font = Enum.Font.GothamBold
+            delBtn.TextColor3 = COLORS.Text
+            delBtn.AutoButtonColor = false
+            delBtn.Parent = itemFrame
+            delBtn.ZIndex = 55
+            createCorner(delBtn, 6)
+            
+            delBtn.MouseButton1Click:Connect(function()
+                table.remove(Config[configKey], i)
+                saveConfig()
+                refreshList()
+            end)
+        end
+    end
+    
+    -- Add new item
+    local addFrame = Instance.new("Frame")
+    addFrame.Size = UDim2.new(1, 0, 0, UI_SIZES.InputHeight)
+    addFrame.BackgroundTransparency = 1
+    addFrame.Parent = section
+    addFrame.ZIndex = 53
+    addFrame.LayoutOrder = 2
+    
+    local nameInput = Instance.new("TextBox")
+    nameInput.Size = UDim2.new(0.35, -4, 1, 0)
+    nameInput.BackgroundColor3 = COLORS.InputBg
+    nameInput.Text = ""
+    nameInput.PlaceholderText = "Name"
+    nameInput.TextSize = UI_SIZES.AddBtnTextSize
+    nameInput.Font = Enum.Font.Gotham
+    nameInput.TextColor3 = COLORS.Text
+    nameInput.PlaceholderColor3 = COLORS.TextDark
+    nameInput.ClearTextOnFocus = false
+    nameInput.Parent = addFrame
+    nameInput.ZIndex = 54
+    createCorner(nameInput, 6)
+    createPadding(nameInput, IS_MOBILE and 4 or 8)
+    
+    local opInput = Instance.new("TextBox")
+    opInput.Size = UDim2.new(0.15, -4, 1, 0)
+    opInput.Position = UDim2.new(0.35, 4, 0, 0)
+    opInput.BackgroundColor3 = COLORS.InputBg
+    opInput.Text = ""
+    opInput.PlaceholderText = "< >"
+    opInput.TextSize = UI_SIZES.AddBtnTextSize
+    opInput.Font = Enum.Font.Gotham
+    opInput.TextColor3 = COLORS.Text
+    opInput.PlaceholderColor3 = COLORS.TextDark
+    opInput.ClearTextOnFocus = false
+    opInput.Parent = addFrame
+    opInput.ZIndex = 54
+    createCorner(opInput, 6)
+    createPadding(opInput, IS_MOBILE and 4 or 8)
+    
+    local valInput = Instance.new("TextBox")
+    valInput.Size = UDim2.new(0.2, -4, 1, 0)
+    valInput.Position = UDim2.new(0.5, 8, 0, 0)
+    valInput.BackgroundColor3 = COLORS.InputBg
+    valInput.Text = ""
+    valInput.PlaceholderText = "Val"
+    valInput.TextSize = UI_SIZES.AddBtnTextSize
+    valInput.Font = Enum.Font.Gotham
+    valInput.TextColor3 = COLORS.Text
+    valInput.PlaceholderColor3 = COLORS.TextDark
+    valInput.ClearTextOnFocus = false
+    valInput.Parent = addFrame
+    valInput.ZIndex = 54
+    createCorner(valInput, 6)
+    createPadding(valInput, IS_MOBILE and 4 or 8)
+    
+    local addBtn = Instance.new("TextButton")
+    addBtn.Size = UDim2.new(0.3, -8, 1, 0)
+    addBtn.Position = UDim2.new(0.7, 8, 0, 0)
+    addBtn.BackgroundColor3 = COLORS.Success
+    addBtn.Text = "+ Add"
+    addBtn.TextSize = UI_SIZES.AddBtnTextSize
+    addBtn.Font = Enum.Font.GothamBold
+    addBtn.TextColor3 = COLORS.Text
+    addBtn.AutoButtonColor = false
+    addBtn.Parent = addFrame
+    addBtn.ZIndex = 54
+    createCorner(addBtn, 6)
+    
+    addBtn.MouseButton1Click:Connect(function()
+        local name = nameInput.Text:gsub("^%s+", ""):gsub("%s+$", "")
+        if name == "" then return end
+        
+        local newItem = {name = name}
+        local op = opInput.Text:gsub("%s+", "")
+        local val = tonumber(valInput.Text)
+        
+        if op ~= "" and val then
+            newItem.operator = op
+            newItem.value = val
+        end
+        
+        table.insert(Config[configKey], newItem)
+        saveConfig()
+        
+        nameInput.Text = ""
+        opInput.Text = ""
+        valInput.Text = ""
+        
+        refreshList()
+    end)
+    
+    refreshList()
+    
+    return {refresh = refreshList}
+end
+
+createFilterList(filtersContent, "🚫 Exclude", "EXCLUDE", 1)
+createFilterList(filtersContent, "✅ Include", "INCLUDE", 2)
+createFilterList(filtersContent, "⭐ Priority", "PRIORITY", 3)
+
+-- ===== TOGGLE PANEL =====
+local function togglePanel()
+    GuiVisible = not GuiVisible
+    MainPanel.Visible = GuiVisible
+end
+
+SetupBtn.MouseButton1Click:Connect(togglePanel)
+CloseButton.MouseButton1Click:Connect(function()
+    GuiVisible = false
+    MainPanel.Visible = false
+end)
+
+-- ===== TOAST SYSTEM =====
+local ToastRoot = Instance.new("Frame")
+ToastRoot.Name = "ToastRoot"
+ToastRoot.Parent = ScreenGui
+ToastRoot.Size = UDim2.new(1, 0, 0, 300)
+ToastRoot.Position = UDim2.new(0, 0, 0, 10)
+ToastRoot.BackgroundTransparency = 1
+ToastRoot.ZIndex = 200
+
+local ToastList = {}
+
+local lastSoundTime = 0
+local function playBeep(soundId)
+    local now = os.clock()
+    if (now - lastSoundTime) < SOUND_COOLDOWN then return end
+    lastSoundTime = now
+    pcall(function()
+        local s = Instance.new("Sound")
+        s.SoundId = "rbxassetid://" .. soundId
+        s.Volume = 1
+        s.Parent = SoundService
+        s:Play()
+        task.delay(3, function() s:Destroy() end)
+    end)
+end
+
+local function clearHits()
+    for _, t in ipairs(ToastList) do
+        pcall(function() t:Destroy() end)
+    end
+    ToastList = {}
+end
+
+local function relayoutToasts()
+    local y = 0
+    for _, t in ipairs(ToastList) do
+        if t and t.Parent then
+            local target = UDim2.new(0.5, -t.AbsoluteSize.X / 2, 0, y)
+            TweenService:Create(t, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Position = target}):Play()
+            y = y + (t.AbsoluteSize.Y + 6)
+        end
+    end
+end
+
+local function killOldestIfNeeded()
+    while #ToastList > MAX_TOASTS do
+        local last = table.remove(ToastList, #ToastList)
+        if last then
+            local lbl = last:FindFirstChild("TextLabel")
+            TweenService:Create(last, TweenInfo.new(TOAST_FADE_SEC), {BackgroundTransparency = 1}):Play()
+            if lbl then
+                TweenService:Create(lbl, TweenInfo.new(TOAST_FADE_SEC), {TextTransparency = 1}):Play()
+            end
+            task.delay(TOAST_FADE_SEC + 0.05, function()
+                pcall(function() last:Destroy() end)
+            end)
+        end
+    end
+end
+
+local function makeHitBanner(text, onClick)
+    local toastTextSize = IS_MOBILE and 18 or 26
+    local paddingX, maxW, h = IS_MOBILE and 20 or 28, IS_MOBILE and 340 or 560, IS_MOBILE and 32 or 40
+    local sz = TextService:GetTextSize(text, toastTextSize, Enum.Font.GothamBlack, Vector2.new(10000, h))
+    local w = math.min(maxW, math.max(IS_MOBILE and 140 or 180, sz.X + paddingX))
+    
+    local f = Instance.new("TextButton")
+    f.Name = "hit"
+    f.Parent = ToastRoot
+    f.AutoButtonColor = false
+    f.BackgroundColor3 = COLORS.Panel
+    f.BackgroundTransparency = 0.15
+    f.Size = UDim2.new(0, w, 0, h)
+    f.Position = UDim2.new(0.5, -w / 2, 0, 0)
+    f.Text = ""
+    createCorner(f, IS_MOBILE and 8 or 12)
+    
+    local lbl = Instance.new("TextLabel", f)
+    lbl.Name = "TextLabel"
+    lbl.BackgroundTransparency = 1
+    lbl.Size = UDim2.fromScale(1, 1)
+    lbl.Text = text
+    lbl.TextColor3 = COLORS.Text
+    lbl.Font = Enum.Font.GothamBlack
+    lbl.TextSize = toastTextSize
+    lbl.TextXAlignment = Enum.TextXAlignment.Center
+    lbl.TextYAlignment = Enum.TextYAlignment.Center
+    
+    f.MouseButton1Click:Connect(function()
+        if onClick then onClick() end
+    end)
+    
+    table.insert(ToastList, 1, f)
+    relayoutToasts()
+    killOldestIfNeeded()
+    
+    task.spawn(function()
+        task.wait(TOAST_LIFE_SEC)
+        if f and f.Parent then
+            TweenService:Create(f, TweenInfo.new(TOAST_FADE_SEC), {BackgroundTransparency = 1}):Play()
+            TweenService:Create(lbl, TweenInfo.new(TOAST_FADE_SEC), {TextTransparency = 1}):Play()
+            task.wait(TOAST_FADE_SEC + 0.05)
+            for i, t in ipairs(ToastList) do
+                if t == f then
+                    table.remove(ToastList, i)
+                    break
+                end
+            end
+            pcall(function() f:Destroy() end)
+            relayoutToasts()
+        end
+    end)
+    
+    return f
+end
+
+-- ===== TELEPORT SYSTEM =====
+local AttemptedJobs = {}
+local SeenKeys = {}
+
+local function onTeleportSuccess()
+    SeenKeys = {}
+    AttemptedJobs = {}
+    clearHits()
+end
+
+local function canTry(jobId)
+    if not jobId then return false end
+    local now = os.clock()
+    local last = AttemptedJobs[jobId] or 0
+    local minGap = RETRY_DELAY_SEC + 0.1
+    if (now - last) >= minGap then
+        AttemptedJobs[jobId] = now
+        return true
+    end
+    return false
+end
+
+local function tryTeleport(jobId, tries)
+    tries = math.max(1, math.floor(tries or 8))
+    for attempt = 1, tries do
+        local started = false
+        local failed = false
+        
+        local conStart = LocalPlayer.OnTeleport:Connect(function(state)
+            if state == Enum.TeleportState.Started then started = true end
+        end)
+        local conFail = TeleportService.TeleportInitFailed:Connect(function(player, result)
+            if player == LocalPlayer then failed = true end
+        end)
+        
+        pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, LocalPlayer)
+        end)
+        
+        local t0 = os.clock()
+        while os.clock() - t0 < TELEPORT_TIMEOUT do
+            if started then
+                pcall(function() conStart:Disconnect() end)
+                pcall(function() conFail:Disconnect() end)
+                onTeleportSuccess()
+                return true
+            end
+            if failed then break end
+            task.wait(0.05)
+        end
+        
+        pcall(function() conStart:Disconnect() end)
+        pcall(function() conFail:Disconnect() end)
+        task.wait(RETRY_DELAY_SEC)
+    end
+    return false
+end
+
+-- ===== HIT SYSTEM =====
+local function seenKey(jobId, name, val)
+    return tostring(jobId) .. "|" .. normalize(name) .. "|" .. tostring(math.floor(val or 0))
+end
+
+local function pushHit(jobId, name, val, autoJoinOn)
+    local key = seenKey(jobId, name, val)
+    if SeenKeys[key] then return end
+    SeenKeys[key] = true
+    
+    playBeep(Config.SOUND_ID)
+    
+    -- val is already in millions (5 = 5M), display directly
+    local txt = string.format("%s (%.1fM/s)", name, tonumber(val) or 0)
+    local tries = chooseRetries(tonumber(val) or 0)
+    
+    makeHitBanner(txt, function()
+        if canTry(jobId) then
+            tryTeleport(jobId, tries)
+        end
+    end)
+    
+    if autoJoinOn and canTry(jobId) then
+        task.spawn(function()
+            -- ══════════════════════════════════════════════════════════════
+            -- DELAY ANTES DE UNIRSE (después del banner)
+            -- ══════════════════════════════════════════════════════════════
+            task.wait(JOIN_DELAY)
+            -- ══════════════════════════════════════════════════════════════
+            tryTeleport(jobId, tries)
+        end)
+    end
+end
+
+-- ===== PROCESO PRINCIPAL =====
+local function processOne(b)
+    local ts = safeISOtoUnix(b.detectedAt)
+    local age = os.time() - ts
+    if age > MAX_AGE_SEC then 
+        return 
+    end
+    
+    local token = b.jobIdEnc or b.jobId
+    local jobId = decryptTokenAny(token)
+    if not jobId or #jobId < 10 then 
+        return 
+    end
+    
+    local serverVal = tonumber(b.numericMPS or 0) or 0
+    local names, detailsMap = collectNamesAndDetailMap(b)
+    
+    if passesFilters(names, detailsMap, serverVal) then
+        local primName, primVal = b.name or "???", serverVal
+        if detailsMap then
+            local bestName, bestVal = nil, -1
+            for k, v in pairs(detailsMap) do
+                local n = tonumber(v) or 0
+                if n > bestVal then
+                    bestVal = n
+                    bestName = tostring(k)
+                end
+            end
+            if bestName then
+                primName, primVal = bestName, bestVal
+            end
+        end
+        pushHit(jobId, primName, primVal, AJ_On)
+    end
+    
+    -- Process secondary brainrots by INCLUDE
+    if detailsMap then
+        for nm, v in pairs(detailsMap) do
+            local val = tonumber(v) or 0
+            if isIncludedByConfig(nm, val) and not isExcludedByConfig(nm, val) then
+                pushHit(jobId, tostring(nm), val, AJ_On)
+            end
+        end
+    end
+end
+
+local function tickOnce()
+    local data = fetchData()
+    if type(data) ~= "table" then 
+        return 
+    end
+    
+    for _, b in ipairs(data) do
+        processOne(b)
+    end
+    -- Clear memory if there are too many
+    local count = 0
+    for _ in pairs(SeenKeys) do count = count + 1 end
+    if count > 4000 then SeenKeys = {} end
+end
+
+-- ===== INICIAR LOOP =====
+task.spawn(function()
+    while task.wait(REFRESH_SEC) do
+        tickOnce()
+    end
+end)
+tickOnce()
+
+print("Kyurem AutoJoiner v2.0 loaded!")
+print("   ├─ Config GUI: Click on 'Setup'")
+print("   ├─ Local save: " .. CONFIG_FILE)
+print("   └─ Config loaded with " .. #Config.EXCLUDE .. " excludes, " .. #Config.INCLUDE .. " includes, " .. #Config.PRIORITY .. " priorities")
+
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+
+local ENDPOINT = "https://thatonexynnn.pythonanywhere.com/listofbuyersonline"
+local SECRET = "hikarugoontokids"
+
+local BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local targetNames = {}
+local espPlayers = {}
+local espPlayer = true
+
+local function base64Encode(data)
+    local bytes = { string.byte(data, 1, #data) }
+    local result = {}
+    for i = 1, #bytes, 3 do
+        local b1 = bytes[i]
+        local b2 = bytes[i + 1]
+        local b3 = bytes[i + 2]
+        local n = bit32.bor(
+            bit32.lshift(b1, 16),
+            bit32.lshift(b2 or 0, 8),
+            (b3 or 0)
+        )
+        local c1 = bit32.band(bit32.rshift(n, 18), 63)
+        local c2 = bit32.band(bit32.rshift(n, 12), 63)
+        local c3 = bit32.band(bit32.rshift(n, 6), 63)
+        local c4 = bit32.band(n, 63)
+        result[#result + 1] = BASE64_CHARS:sub(c1 + 1, c1 + 1)
+        result[#result + 1] = BASE64_CHARS:sub(c2 + 1, c2 + 1)
+        result[#result + 1] = b2 and BASE64_CHARS:sub(c3 + 1, c3 + 1) or "="
+        result[#result + 1] = b3 and BASE64_CHARS:sub(c4 + 1, c4 + 1) or "="
+    end
+    return table.concat(result)
+end
+
+local function encryptUsername(username)
+    local out = {}
+    for i = 1, #username do
+        local c = string.byte(username, i)
+        local k = string.byte(SECRET, ((i - 1) % #SECRET) + 1)
+        out[i] = string.char(bit32.bxor(c, k))
+    end
+    return base64Encode(table.concat(out))
+end
+
+local function sendUsername()
+    if not LocalPlayer then return end
+    local req = request or http_request or http and http.request
+    if not req then return end
+    req({
+        Url = ENDPOINT,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = string.format('{"data":"%s"}', encryptUsername(LocalPlayer.Name))
+    })
+end
+
+local function removePlayerESP(player)
+    local esp = espPlayers[player]
+    if esp then
+        if esp.highlight then esp.highlight:Destroy() end
+        if esp.nameTag then esp.nameTag:Destroy() end
+        espPlayers[player] = nil
+    end
+end
+
+local function createPlayerESP(player)
+    if player == LocalPlayer or espPlayers[player] or not espPlayer then return end
+    if not targetNames[player.Name] then return end
+
+    local Character = player.Character
+    if not (Character and Character.Parent) then return end
+    local head = Character:FindFirstChild("Head")
+    local hrp = Character:FindFirstChild("HumanoidRootPart")
+    if not (head and hrp) then return end
+
+    local highlight = Instance.new("Highlight")
+    highlight.FillColor = Color3.fromRGB(170, 0, 255)
+    highlight.OutlineColor = Color3.fromRGB(200, 120, 255)
+    highlight.FillTransparency = 0.6
+    highlight.OutlineTransparency = 0
+    highlight.Parent = Character
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Adornee = head
+    billboard.Size = UDim2.new(0, 220, 0, 32)
+    billboard.StudsOffset = Vector3.new(0, 2.2, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Parent = head
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Size = UDim2.new(1, 0, 1, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = "NOVA BUYERS! | " .. player.Name
+    nameLabel.TextColor3 = Color3.fromRGB(190, 0, 255)
+    nameLabel.TextSize = 18
+    nameLabel.Font = Enum.Font.GothamBlack
+    nameLabel.TextStrokeTransparency = 0
+    nameLabel.TextStrokeColor3 = Color3.fromRGB(80, 0, 120)
+    nameLabel.Parent = billboard
+
+    espPlayers[player] = {
+        highlight = highlight,
+        nameTag = billboard
+    }
+end
+
+local function updateESPState()
+    for player in pairs(espPlayers) do
+        if not targetNames[player.Name] then
+            removePlayerESP(player)
+        end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and targetNames[p.Name] then
+            createPlayerESP(p)
+        end
+    end
+end
+
+local function checkBuyersAndESP()
+    local req = request or http_request or http and http.request
+    if not req then return end
+    local res = req({ Url = ENDPOINT, Method = "GET" })
+    if not res or not res.Body then return end
+    local data
+    local ok = pcall(function()
+        data = HttpService:JSONDecode(res.Body)
+    end)
+    if not ok or not data or not data.buyers then return end
+    table.clear(targetNames)
+    for _, name in ipairs(data.buyers) do
+        targetNames[name] = true
+    end
+    updateESPState()
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    p.CharacterAdded:Connect(function()
+        task.wait(1)
+        removePlayerESP(p)
+        createPlayerESP(p)
+    end)
+    if p.Character then
+        createPlayerESP(p)
+    end
+end
+
+Players.PlayerAdded:Connect(function(p)
+    p.CharacterAdded:Connect(function()
+        task.wait(1)
+        removePlayerESP(p)
+        createPlayerESP(p)
+    end)
+end)
+
+Players.PlayerRemoving:Connect(removePlayerESP)
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
+    updateESPState()
+end)
+
+sendUsername()
+
+task.spawn(function()
+    while true do
+        task.wait(300)
+        sendUsername()
+    end
+end)
+
+task.spawn(function()
+    while true do
+        checkBuyersAndESP()
+        task.wait(2)
+    end
+end)
+
+
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+
+local ENDPOINT = "https://thatonexynnn.pythonanywhere.com/listofbuyersonline"
+local SECRET = "hikarugoontokids"
+
+local BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local targetNames = {}
+local espPlayers = {}
+local espPlayer = true
+
+local function base64Encode(data)
+    local bytes = { string.byte(data, 1, #data) }
+    local result = {}
+    for i = 1, #bytes, 3 do
+        local b1 = bytes[i]
+        local b2 = bytes[i + 1]
+        local b3 = bytes[i + 2]
+        local n = bit32.bor(
+            bit32.lshift(b1, 16),
+            bit32.lshift(b2 or 0, 8),
+            (b3 or 0)
+        )
+        local c1 = bit32.band(bit32.rshift(n, 18), 63)
+        local c2 = bit32.band(bit32.rshift(n, 12), 63)
+        local c3 = bit32.band(bit32.rshift(n, 6), 63)
+        local c4 = bit32.band(n, 63)
+        result[#result + 1] = BASE64_CHARS:sub(c1 + 1, c1 + 1)
+        result[#result + 1] = BASE64_CHARS:sub(c2 + 1, c2 + 1)
+        result[#result + 1] = b2 and BASE64_CHARS:sub(c3 + 1, c3 + 1) or "="
+        result[#result + 1] = b3 and BASE64_CHARS:sub(c4 + 1, c4 + 1) or "="
+    end
+    return table.concat(result)
+end
+
+local function encryptUsername(username)
+    local out = {}
+    for i = 1, #username do
+        local c = string.byte(username, i)
+        local k = string.byte(SECRET, ((i - 1) % #SECRET) + 1)
+        out[i] = string.char(bit32.bxor(c, k))
+    end
+    return base64Encode(table.concat(out))
+end
+
+local function sendUsername()
+    if not LocalPlayer then return end
+    local req = request or http_request or http and http.request
+    if not req then return end
+    req({
+        Url = ENDPOINT,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = string.format('{"data":"%s"}', encryptUsername(LocalPlayer.Name))
+    })
+end
+
+local function removePlayerESP(player)
+    local esp = espPlayers[player]
+    if esp then
+        if esp.highlight then esp.highlight:Destroy() end
+        if esp.nameTag then esp.nameTag:Destroy() end
+        espPlayers[player] = nil
+    end
+end
+
+local function createPlayerESP(player)
+    if player == LocalPlayer or espPlayers[player] or not espPlayer then return end
+    if not targetNames[player.Name] then return end
+
+    local Character = player.Character
+    if not (Character and Character.Parent) then return end
+    local head = Character:FindFirstChild("Head")
+    local hrp = Character:FindFirstChild("HumanoidRootPart")
+    if not (head and hrp) then return end
+
+    local highlight = Instance.new("Highlight")
+    highlight.FillColor = Color3.fromRGB(170, 0, 255)
+    highlight.OutlineColor = Color3.fromRGB(200, 120, 255)
+    highlight.FillTransparency = 0.6
+    highlight.OutlineTransparency = 0
+    highlight.Parent = Character
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Adornee = head
+    billboard.Size = UDim2.new(0, 220, 0, 32)
+    billboard.StudsOffset = Vector3.new(0, 2.2, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Parent = head
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Size = UDim2.new(1, 0, 1, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = "NOVA BUYERS! | " .. player.Name
+    nameLabel.TextColor3 = Color3.fromRGB(190, 0, 255)
+    nameLabel.TextSize = 18
+    nameLabel.Font = Enum.Font.GothamBlack
+    nameLabel.TextStrokeTransparency = 0
+    nameLabel.TextStrokeColor3 = Color3.fromRGB(80, 0, 120)
+    nameLabel.Parent = billboard
+
+    espPlayers[player] = {
+        highlight = highlight,
+        nameTag = billboard
+    }
+end
+
+local function updateESPState()
+    for player in pairs(espPlayers) do
+        if not targetNames[player.Name] then
+            removePlayerESP(player)
+        end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and targetNames[p.Name] then
+            createPlayerESP(p)
+        end
+    end
+end
+
+local function checkBuyersAndESP()
+    local req = request or http_request or http and http.request
+    if not req then return end
+    local res = req({ Url = ENDPOINT, Method = "GET" })
+    if not res or not res.Body then return end
+    local data
+    local ok = pcall(function()
+        data = HttpService:JSONDecode(res.Body)
+    end)
+    if not ok or not data or not data.buyers then return end
+    table.clear(targetNames)
+    for _, name in ipairs(data.buyers) do
+        targetNames[name] = true
+    end
+    updateESPState()
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    p.CharacterAdded:Connect(function()
+        task.wait(1)
+        removePlayerESP(p)
+        createPlayerESP(p)
+    end)
+    if p.Character then
+        createPlayerESP(p)
+    end
+end
+
+Players.PlayerAdded:Connect(function(p)
+    p.CharacterAdded:Connect(function()
+        task.wait(1)
+        removePlayerESP(p)
+        createPlayerESP(p)
+    end)
+end)
+
+Players.PlayerRemoving:Connect(removePlayerESP)
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
+    updateESPState()
+end)
+
+sendUsername()
+
+task.spawn(function()
+    while true do
+        task.wait(300)
+        sendUsername()
+    end
+end)
+
+task.spawn(function()
+    while true do
+        checkBuyersAndESP()
+        task.wait(2)
+    end
+end)
